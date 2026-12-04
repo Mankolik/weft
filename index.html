@@ -268,9 +268,10 @@ const HEART='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-w
 
 /* ---------- state ---------- */
 let SHOPS=ls.get('rack.shops',null)||DEFAULT_SHOPS.map(s=>({...s}));
-const cache=ls.get('rack.data2',{});
+const cache=ls.get('rack.data3',{});
 const state={data:cache.shops||{},status:{},fetchedAt:cache.t||0,sel:new Set(),cats:new Set(),sizes:new Set(),q:'',min:'',max:'',stock:false,sale:false,isNew:false,sort:'new',shown:48,wish:false};
 let wish=ls.get('rack.wish',{});            // id -> snapshot
+for(const w of Object.values(wish))if(!w.v3){w.savedVal=null;w.v3=1} // values saved before the currency fix were wrong
 let disp=ls.get('rack.cur','EUR');
 let rates=ls.get('rack.rates',null)||{t:0,r:FALLBACK_RATES,live:false};
 for(const s of SHOPS)if(state.data[keyOf(s.host)])state.status[keyOf(s.host)]='cached';
@@ -290,12 +291,13 @@ function rateNote(){$('rateNote').textContent=rates.live?`Converted with today�
 
 /* ---------- fetching ---------- */
 class Closed extends Error{}
-async function get(url,k,prefer){
+async function get(url,k,prefer,only){
   const custom=ls.get('rack.proxy','');
   const methods=[null];if(custom)methods.push(u=>custom+encodeURIComponent(u));methods.push(...PROXIES);
   const order=methods.map((m,i)=>i);
   const pref=prefer??ls.get('rack.m.'+k,0);
   if(pref>0&&pref<methods.length){order.splice(order.indexOf(pref),1);order.unshift(pref)}
+  if(only&&prefer!=null)order.splice(0,order.length,prefer);
   let last;
   for(const i of order){
     const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),12000);
@@ -339,21 +341,31 @@ async function loadShop(s){
   const k=keyOf(s.host),base='https://'+s.host;
   state.status[k]=state.data[k]?'cached-load':'load';drawRail();
   try{
-    // currency the store is actually pricing in for this visitor
-    let cur='',m;
-    try{const r=await get(base+'/cart.js',k);cur=r.j.currency||'';m=r.m}catch(e){if(e instanceof Closed)throw e}
+    // 1) products, all through ONE route, so every price is in the same currency
+    let m;const seen=new Map();const probe=[];
     const paths=s.col&&s.col.length?s.col.map(c=>'/collections/'+encodeURIComponent(c)+'/products.json'):['/products.json'];
-    const seen=new Map();
     for(const path of paths){
       for(let page=1;page<=12;page++){
-        const r=await get(base+path+'?limit=250&page='+page,k,m);m=r.m;
+        const r=await get(base+path+'?limit=250&page='+page,k,m,m!=null);m=r.m;
         const ps=Array.isArray(r.j.products)?r.j.products:[];
-        for(const raw of ps){if(seen.has(raw.id))continue;const p=slim(raw,k);if(!junk(p,raw))seen.set(raw.id,p)}
+        for(const raw of ps){if(seen.has(raw.id))continue;const p=slim(raw,k);if(!junk(p,raw)){seen.set(raw.id,p);if(probe.length<3&&raw.handle&&raw.variants&&raw.variants.length)probe.push(raw)}}
         if(ps.length<250)break;
       }
     }
-    if(!cur){try{const r=await get(base+'/meta.json',k,m);cur=r.j.currency||''}catch(e){}}
-    state.data[k]={cur:/^[A-Z]{3}$/.test(cur)?cur:'EUR',t:Date.now(),items:[...seen.values()]};
+    // 2) which currency those prices are in: the single-product feed names it (price_currency),
+    //    fetched through the same route and checked against the same variant's price
+    let cur='',sure=false;
+    for(const raw of probe){
+      try{
+        const r=await get(base+'/products/'+encodeURIComponent(raw.handle)+'.json',k,m,true);
+        const vs=(r.j.product&&r.j.product.variants)||[];
+        const v0=raw.variants[0],v=vs.find(x=>String(x.id)===String(v0.id))||vs[0];
+        if(v&&/^[A-Z]{3}$/.test(v.price_currency||'')&&Math.abs(parseFloat(v.price)-parseFloat(v0.price))<.01){cur=v.price_currency;sure=true;break}
+      }catch(e){}
+    }
+    if(!cur){try{const r=await get(base+'/meta.json',k,m,true);cur=r.j.currency||''}catch(e){}}
+    const forced=/^[A-Z]{3}$/.test(s.cur||'')?s.cur:'';
+    state.data[k]={cur:forced||(/^[A-Z]{3}$/.test(cur)?cur:'EUR'),sure:!!forced||sure,detected:cur,t:Date.now(),items:[...seen.values()]};
     state.status[k]='ok';
   }catch(e){
     state.status[k]=e instanceof Closed?'closed':state.data[k]?'stale':'err';
@@ -367,7 +379,7 @@ async function refreshAll(){
   $('upd').textContent='Updating…';
   await Promise.all(SHOPS.map(loadShop));
   state.fetchedAt=Date.now();
-  ls.set('rack.data2',{t:state.fetchedAt,shops:state.data});
+  ls.set('rack.data3',{t:state.fetchedAt,shops:state.data});
   busy=false;stamp();drawNotice();refreshWishSnapshots();
 }
 function stamp(){
@@ -415,7 +427,7 @@ function toggleWish(p){
   else{const pr=price(p);wish[p.id]={id:p.id,added:Date.now(),savedVal:pr.v,savedCur:disp,snap:{...p,d:''}};toast('Saved to wishlist')}
   ls.set('rack.wish',wish);drawWishN();
 }
-function refreshWishSnapshots(){const live=new Map(all().map(p=>[p.id,p]));let ch=false;for(const w of Object.values(wish)){const p=live.get(w.id);if(p){w.snap={...p,d:''};ch=true}}if(ch)ls.set('rack.wish',wish)}
+function refreshWishSnapshots(){const live=new Map(all().map(p=>[p.id,p]));let ch=false;for(const w of Object.values(wish)){const p=live.get(w.id);if(p){w.snap={...p,d:''};if(w.savedVal==null){w.savedVal=price(p).v;w.savedCur=disp}ch=true}}if(ch)ls.set('rack.wish',wish)}
 function drawWishN(){const n=Object.keys(wish).length;$('wishN').hidden=!n;$('wishN').textContent=n;$('wishB').setAttribute('aria-pressed',state.wish)}
 function dropOf(p){const w=wish[p.id];if(!w||p.gone||w.savedCur!==disp)return 0;const v=price(p).v;return w.savedVal&&v<w.savedVal-.5?w.savedVal-v:0}
 
@@ -558,9 +570,9 @@ function drawManager(){
   $('mgp').innerHTML=`<button class="x" id="mx" aria-label="Close">×</button>
   <h2>Shops</h2><p class="small" style="margin:0">Any Shopify store works. Pick the collection the store’s own “shop all” page uses so hidden and archived items stay out.</p>
   <h3>Your shops</h3>
-  ${SHOPS.map((s,i)=>`<div class="srow"><div class="hd"><i class="dot ${{ok:'ok',err:'err',stale:'err',closed:'closed'}[state.status[keyOf(s.host)]]||''}"></i><div class="nm"><b>${esc(s.name)}</b><span class="small">${esc(s.host)} · ${s.col&&s.col.length?esc(s.col.join(', ')):'whole store'}</span></div>
+  ${SHOPS.map((s,i)=>`<div class="srow"><div class="hd"><i class="dot ${{ok:'ok',err:'err',stale:'err',closed:'closed'}[state.status[keyOf(s.host)]]||''}"></i><div class="nm"><b>${esc(s.name)}</b><span class="small">${esc(s.host)} · ${s.col&&s.col.length?esc(s.col.join(', ')):'whole store'}${state.data[keyOf(s.host)]?` · ${esc(state.data[keyOf(s.host)].cur)}`:''}</span></div>
   <button class="btn sm" data-edit="${i}">${openRow===i?'Done':'Edit'}</button><button class="ib plain" data-del="${i}" aria-label="Remove ${esc(s.name)}"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></div>
-  ${openRow===i?`<div class="cols" id="cols">Loading collections…</div>`:''}</div>`).join('')}
+  ${openRow===i?`<label class="tog" style="margin-top:10px">Prices from this shop are in <select class="sel" id="scur" data-i="${i}">${curOpts(s)}</select></label><div class="cols" id="cols">Loading collections…</div>`:''}</div>`).join('')}
   <h3>Add a shop</h3>
   <div class="row"><input class="inp" id="addU" placeholder="e.g. somebrand.com" inputmode="url" autocapitalize="off"><button class="btn dark" id="addB">Add</button></div>
   <h3>Move to another device</h3>
@@ -571,6 +583,11 @@ function drawManager(){
   <input class="inp" id="proxyU" placeholder="https://my-relay.example/?url=" value="${esc(ls.get('rack.proxy',''))}">
   <div style="margin-top:24px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" id="defB">Reset to the original 8</button></div>`;
   if(openRow!=null)fillCols(SHOPS[openRow]);
+}
+function curOpts(s){
+  const d=state.data[keyOf(s.host)],det=d&&d.detected;
+  const list=[...new Set([...DISPLAY_CUR,...Object.keys(FALLBACK_RATES),s.cur||'EUR'])];
+  return `<option value="" ${s.cur?'':'selected'}>Auto${det?` (${esc(det)})`:''}</option>`+list.map(c=>`<option ${c===s.cur?'selected':''}>${esc(c)}</option>`).join('');
 }
 async function fillCols(s){
   try{
@@ -645,11 +662,11 @@ $('mg').onclick=async e=>{
   const col=t.closest('[data-col]');if(col&&openRow!=null){const s=SHOPS[openRow];const h=col.dataset.col;if(!h)s.col=[];else{const st=new Set(s.col||[]);st.has(h)?st.delete(h):st.add(h);s.col=[...st]}saveShops();dirty=true;fillCols(s);const sm=col.closest('.srow').querySelector('.small');sm.textContent=`${s.host} · ${s.col.length?s.col.join(', '):'whole store'}`;return}
   if(t.id==='addB'){addShop($('addU').value);return}
   if(t.id==='expB'){const code=btoa(unescape(encodeURIComponent(JSON.stringify({v:1,shops:SHOPS,wish,cur:disp}))));try{await navigator.clipboard.writeText(code);toast('Setup code copied')}catch(x){$('impU').value=code;$('impU').select();toast('Copy the code from the box')}return}
-  if(t.id==='impB'){try{const d=JSON.parse(decodeURIComponent(escape(atob($('impU').value.trim()))));if(!Array.isArray(d.shops))throw 0;SHOPS=d.shops.filter(s=>s&&typeof s.host==='string').map(s=>({name:String(s.name||s.host),host:String(s.host),col:Array.isArray(s.col)?s.col.map(String):[]}));wish=d.wish&&typeof d.wish==='object'?d.wish:wish;if(d.cur)disp=String(d.cur);ls.set('rack.wish',wish);ls.set('rack.cur',disp);saveShops();drawCur();drawWishN();closeAll();state.data={};refreshAll();toast('Setup loaded')}catch(x){toast('That code didn’t work')}return}
+  if(t.id==='impB'){try{const d=JSON.parse(decodeURIComponent(escape(atob($('impU').value.trim()))));if(!Array.isArray(d.shops))throw 0;SHOPS=d.shops.filter(s=>s&&typeof s.host==='string').map(s=>({name:String(s.name||s.host),host:String(s.host),col:Array.isArray(s.col)?s.col.map(String):[],cur:/^[A-Z]{3}$/.test(s.cur||'')?s.cur:''}));wish=d.wish&&typeof d.wish==='object'?d.wish:wish;if(d.cur)disp=String(d.cur);ls.set('rack.wish',wish);ls.set('rack.cur',disp);saveShops();drawCur();drawWishN();closeAll();state.data={};refreshAll();toast('Setup loaded')}catch(x){toast('That code didn’t work')}return}
   if(t.id==='defB'){SHOPS=DEFAULT_SHOPS.map(s=>({...s}));saveShops();drawManager();dirty=true;return}
 };
 let dirty=false;
-$('mg').addEventListener('change',e=>{if(e.target.id==='proxyU'){ls.set('rack.proxy',e.target.value.trim());dirty=true;toast('Relay saved')}});
+$('mg').addEventListener('change',e=>{if(e.target.id==='scur'){const sh=SHOPS[+e.target.dataset.i];sh.cur=e.target.value;saveShops();dirty=true;toast(sh.cur?`${sh.name}: prices treated as ${sh.cur}`:`${sh.name}: currency auto-detected`);return}if(e.target.id==='proxyU'){ls.set('rack.proxy',e.target.value.trim());dirty=true;toast('Relay saved')}});
 $('mg').addEventListener('keydown',e=>{if(e.target.id==='addU'&&e.key==='Enter')addShop(e.target.value)});
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){if($('mg').classList.contains('on')&&dirty){dirty=false;closeAll();refreshAll();return}closeAll();closeFilters()}
