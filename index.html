@@ -256,7 +256,7 @@ const CATS=[
   ['Tees & tops',/\b(tees?|t-?shirts?|shirts?|tops?|long-?sleeves?|longsleeves?|raglan|rugby|polo|tank|jersey|waffle|henley)\b/i],
   ['Accessories',/\b(bags?|socks?|belts?|scarf|scarves|gloves?|necklaces?|rings?|key ?chains?|wallets?|totes?|jewel\w*|stickers?|pins?|patch(es)?|tags?|bracelets?|earrings?|pendants?)\b/i]
 ];
-const SIZE_ORDER=['XXS','XS','S','M','L','XL','XXL','2XL','XXXL','3XL','4XL','5XL'];
+const SIZE_ORDER=['4XS','XXXS','XXS','XS','S','M','L','XL','XXL','XXXL','4XL','5XL','ONE SIZE'];
 const NEW_MS=30*864e5;
 
 /* ---------- helpers ---------- */
@@ -318,13 +318,29 @@ async function get(url,k,prefer,only){
 function imgUrl(u,w){if(!u)return'';try{const x=new URL(u.startsWith('//')?'https:'+u:u);if(x.protocol!=='https:')return'';x.searchParams.set('width',w);return x.href}catch(e){return''}}
 function cat(t,extra){for(const[c,r]of CATS)if(r.test(t))return c;for(const[c,r]of CATS)if(r.test(extra))return c;return'Other'}
 function text(html){try{return(new DOMParser().parseFromString(String(html||'').replace(/<(script|style)[\s\S]*?<\/\1>/gi,'').replace(/<br\s*\/?>|<\/p>|<\/li>|<\/h\d>/gi,'\n'),'text/html').body.textContent||'').replace(/[ \t]+\n/g,'\n').replace(/\n{3,}/g,'\n\n').trim().slice(0,1200)}catch(e){return''}}
+// one spelling per size across shops: "xsmall"/"X-Small" -> XS, "2X-Large"/"XX Large" -> XXL, "O/S" -> ONE SIZE
+const SZ_CACHE=new Map();
+function normSize(raw){
+  const key=String(raw);if(SZ_CACHE.has(key))return SZ_CACHE.get(key);
+  let out=key.trim().replace(/\s*\(.*?\)\s*/g,' ').trim();
+  const t=out.toLowerCase().replace(/[\s\-_.]+/g,'');
+  let m;
+  if(/^(onesize|os|o\/s|osfa|onesizefitsall|unisize|freesize|uni)$/.test(t))out='ONE SIZE';
+  else if(m=t.match(/^(\d)?(x*)((?:extra)*)(small|medium|large|sml|med|lrg|sm|md|lg|s|m|l)$/)){
+    const b={small:'S',sml:'S',sm:'S',s:'S',medium:'M',med:'M',md:'M',m:'M',large:'L',lrg:'L',lg:'L',l:'L'}[m[4]];
+    const n=m[1]?+m[1]:m[2].length+(m[3].match(/extra/g)||[]).length;
+    out=b==='M'&&n?out.toUpperCase():n>=4&&b!=='M'?n+'X'+b:'X'.repeat(n)+b;
+  }else if(/^eu\d/.test(t))out=out.toUpperCase().replace(/\s+/g,'');
+  else out=out.toUpperCase();
+  SZ_CACHE.set(key,out);return out;
+}
 function sizeKey(s){const u=s.toUpperCase().replace(/\s+/g,'');const i=SIZE_ORDER.indexOf(u);if(i>=0)return[0,i];const n=parseFloat(u.replace(/[^\d.]/g,''));return isNaN(n)?[2,u]:[1,n]}
 function cmpSize(a,b){const x=sizeKey(a),y=sizeKey(b);return x[0]-y[0]||(x[1]<y[1]?-1:x[1]>y[1]?1:0)}
 function slim(p,k){
   const opts=p.options||[],vs=p.variants||[];
   const si=opts.findIndex(o=>/size|größe|grösse|taille|talla|taglia|maat|rozmiar/i.test(o.name||''));
   const sizes=[];
-  if(si>=0){const key='option'+(si+1);for(const v of opts[si].values||[]){sizes.push({n:String(v),a:vs.some(x=>x[key]===v&&x.available)})}}
+  if(si>=0){const key='option'+(si+1);for(const v of opts[si].values||[]){sizes.push({n:normSize(v),a:vs.some(x=>x[key]===v&&x.available)})}}
   const ps=vs.map(v=>parseFloat(v.price)).filter(n=>!isNaN(n));
   const pr=ps.length?Math.min(...ps):NaN;
   const cv=vs.find(v=>parseFloat(v.price)===pr)||vs[0]||{};
@@ -410,7 +426,7 @@ function filtered(){
     if(state.stock&&!p.a)return false;
     if(state.sale&&!p.c)return false;
     if(state.isNew&&now-p.at>NEW_MS)return false;
-    if(state.sizes.size&&!p.z.some(z=>z.a&&state.sizes.has(z.n.toUpperCase())))return false;
+    if(state.sizes.size&&!p.z.some(z=>z.a&&state.sizes.has(normSize(z.n))))return false;
     if(!isNaN(min)||!isNaN(max)){const v=cmpVal(p);if(!isNaN(min)&&v<min)return false;if(!isNaN(max)&&v>max)return false}
     if(toks.length){const hay=(p.t+' '+shopByKey(p.s).name+' '+p.ty+' '+p.cat+' '+p.tg.join(' ')).toLowerCase();if(!toks.every(t=>hay.includes(t)))return false}
     return true;
@@ -458,7 +474,7 @@ function drawFilters(){
   const its=all(),cc={};for(const p of its)cc[p.cat]=(cc[p.cat]||0)+1;
   const cats=Object.keys(cc).sort((a,b)=>a==='Other'?1:b==='Other'?-1:cc[b]-cc[a]);
   $('fCat').innerHTML=cats.map(c=>`<button class="chip" data-cat="${esc(c)}" aria-pressed="${state.cats.has(c)}">${esc(c)} <span class="n">${cc[c]}</span></button>`).join('')||'<span class="small">Loading…</span>';
-  const sc={};for(const p of its)for(const z of p.z)if(z.a){const u=z.n.toUpperCase();sc[u]=(sc[u]||0)+1}
+  const sc={};for(const p of its)for(const z of p.z)if(z.a){const u=normSize(z.n);sc[u]=(sc[u]||0)+1}
   const list=Object.keys(sc).filter(s=>s.length<=10&&(sc[s]>=3||state.sizes.has(s))).sort(cmpSize).slice(0,36);
   $('fSize').innerHTML=list.map(s=>`<button class="chip" data-size="${esc(s)}" aria-pressed="${state.sizes.has(s)}">${esc(s)}</button>`).join('')||'<span class="small">Loading…</span>';
   $('priceH').textContent=`Price (${disp})`;
@@ -491,7 +507,7 @@ function card(p,i){
   const s=shopByKey(p.s),pr=price(p);
   const a=imgUrl(p.im[0],520),b=imgUrl(p.im[1],520);
   const off=p.c?Math.round((1-p.p/p.c)*100):0;
-  const avail=p.z.filter(z=>z.a).map(z=>z.n);
+  const avail=p.z.filter(z=>z.a).map(z=>normSize(z.n));
   const low=p.a&&p.z.length>=3&&avail.length===1;
   const seenD=p.seen?new Date(p.seen).toLocaleDateString([], {day:'numeric',month:'short'}):'';
   const sz=p.off==='closed'?`Store closed · last seen ${seenD}`:p.off==='gone'?'No longer listed':p.off?`Couldn’t check · last seen ${seenD}`:!p.z.length?'':avail.length?(low?'Last size: ':'')+avail.join(' · '):'All sizes sold out';
@@ -551,7 +567,7 @@ function openP(p){
   <div class="price ${p.c?'sale':''}">${esc(fmt(pr.v,disp,pr.approx))}${p.c?`<s>${esc(fmt(pr.was,disp,pr.approx).replace('≈ ',''))}</s>`:''}</div>
   ${pr.approx&&c?`<div class="orig">${esc(fmt(p.p,c))} at the shop</div>`:''}
   <div class="stock"><i class="dot ${p.off==='closed'?'closed':p.off?'':p.a?'ok':'err'}"></i>${p.off==='closed'?`Store is closed right now. Last seen ${p.seen?esc(new Date(p.seen).toLocaleDateString()):''}${p.a?' with sizes in stock':''}. It’ll update when the store reopens.`:p.off==='gone'?'No longer listed by the shop':p.off?'Couldn’t check the shop just now':!p.a?'Sold out':p.z.length?`${inS} of ${p.z.length} sizes in stock`:'In stock'}</div>
-  ${p.z.length?`<div class="sizes">${p.z.map(z=>`<span class="${z.a?'':'no'}">${esc(z.n)}</span>`).join('')}</div>`:''}
+  ${p.z.length?`<div class="sizes">${p.z.map(z=>`<span class="${z.a?'':'no'}">${esc(normSize(z.n))}</span>`).join('')}</div>`:''}
   <div class="acts"><a class="cta" href="${esc(url)}" target="_blank" rel="noopener">View on ${esc(s.name)} ↗</a><button class="ib" id="pvh" aria-pressed="${isWished(p.id)}" aria-label="Save to wishlist">${HEART.replace('<svg','<svg width="22" height="22"')}</button></div>
   ${p.d?`<div class="desc">${esc(p.d)}</div>`:''}</div>`;
   $('ov').classList.add('on');document.body.style.overflow='hidden';$('pv').scrollTop=0;
